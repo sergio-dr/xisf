@@ -1038,8 +1038,12 @@ class XISF:
             # Create file metadata
             xisf_metadata["XISF:CreationTime"] = {
                 "id": "XISF:CreationTime",
-                "type": "String",
-                "value": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+                # spec 11.4.1 declares XISF:CreationTime of type TimePoint
+                "type": "TimePoint",
+                # A time point should always specify a time zone; UTC as "Z"
+                "value": datetime.now(timezone.utc)
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z"),
             }
             xisf_metadata["XISF:CreatorApplication"] = {
                 "id": "XISF:CreatorApplication",
