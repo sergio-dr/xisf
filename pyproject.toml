@@ -31,3 +31,5 @@ test = ["pytest>=7"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# An XISFWarning a test does not expect with pytest.warns() fails that test
+filterwarnings = ["error::xisf.XISFWarning"]
