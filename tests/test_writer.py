@@ -578,6 +578,49 @@ def test_image_id_of_wrong_type_is_refused(tmp_path):
         XISF.write(str(path), np.zeros((4, 6), np.uint16), "t", {"id": 42})
 
 
+# --------------------------------------------------------------------------
+# Optional Image offset attribute (spec 11.5.2)
+# --------------------------------------------------------------------------
+
+
+def test_offset_is_written_and_read_back(tmp_path):
+    """The optional offset (pedestal) can be supplied in image_metadata.
+
+    Spec 11.5.2: offset is a non-negative floating point sample value that has
+    been added to every pixel sample to keep the pixel data positive.
+    """
+    im = np.zeros((4, 6), np.float32)
+    path = tmp_path / "offset.xisf"
+    XISF.write(str(path), im, "t", {"offset": 0.125})
+
+    assert read_image_attrs(path)["offset"] == "0.125"
+    assert XISF(str(path)).get_images_metadata()[0]["offset"] == "0.125"
+
+
+def test_offset_accepts_a_string(tmp_path):
+    """Metadata read from another XISF file holds raw attribute strings."""
+    path = tmp_path / "offset_str.xisf"
+    XISF.write(str(path), np.zeros((4, 6), np.float32), "t", {"offset": "0.0625"})
+    assert read_image_attrs(path)["offset"] == "0.0625"
+
+
+def test_zero_offset_is_omitted(tmp_path):
+    """Zero is the spec default, so the attribute is not serialized."""
+    path = tmp_path / "offset_zero.xisf"
+    XISF.write(str(path), np.zeros((4, 6), np.float32), "t", {"offset": 0})
+    assert "offset" not in read_image_attrs(path)
+
+
+@pytest.mark.parametrize("offset", [-0.5, "nan", "inf", "-inf", "abc"])
+def test_invalid_offset_is_refused(tmp_path, offset):
+    """offset must be a finite, non-negative floating point value (11.5.2)."""
+    path = tmp_path / "offset_bad.xisf"
+    with pytest.raises(XISFError, match="offset"):
+        XISF.write(
+            str(path), np.zeros((4, 6), np.float32), "t", {"offset": offset}
+        )
+
+
 def test_three_d_array_with_ambiguous_trailing_axis_is_spatial(tmp_path):
     """A (H, W, 4) array is NOT a 4-channel image under the default inference.
 

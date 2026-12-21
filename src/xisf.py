@@ -886,10 +886,12 @@ class XISF:
               im_data.astype(im_data.dtype.newbyteorder("=")).
             creator_app: string for XISF:CreatorApplication file property (defaults to python version in None provided)
             image_metadata: dict with the same structure described for m_i in get_images_metadata().
-              Only 'id', 'FITSKeywords' and 'XISFProperties' keys are actually written. The 'id'
-              defaults to 'image' and shall match [_a-zA-Z][_a-zA-Z0-9]* (spec 11.5.2), an
-              invalid one raises XISFError. The rest of the keys, such as 'geometry',
-              'sampleFormat' and 'pixelStorage', are derived from im_data and ignored.
+              Only 'id', 'offset', 'FITSKeywords' and 'XISFProperties' keys are actually written.
+              The 'id' defaults to 'image' and shall match [_a-zA-Z][_a-zA-Z0-9]* (spec 11.5.2), an
+              invalid one raises XISFError. The 'offset' key is the optional Image offset
+              attribute (a non-negative floating point pedestal, spec 11.5.2); it is omitted
+              when zero or absent. The rest of the keys, such as 'geometry', 'sampleFormat'
+              and 'pixelStorage', are derived from im_data and ignored.
             xisf_metadata: file metadata, dict with the same structure returned by get_file_metadata()
             codec: compression codec ('zlib', 'lz4', 'lz4hc' or 'zstd'), or None to disable compression
             shuffle: whether to apply byte-shuffling before compression (ignored if codec is None). Recommended
@@ -1179,6 +1181,26 @@ class XISF:
         im_id = image_metadata.get("id", "image")
         XISF._validate_image_id(im_id)
         im_attrs = _create_image_metadata(im_id)
+
+        # Optional Image offset attribute: a non-negative floating point pedestal
+        # added to every pixel sample (spec 11.5.2). Its default is zero, so a
+        # zero offset is omitted rather than serialized.
+        offset = image_metadata.get("offset")
+        if offset is not None:
+            try:
+                offset_value = float(offset)
+            except (TypeError, ValueError):
+                raise XISFError(
+                    f"Image offset {offset!r} is not a floating point number"
+                ) from None
+            if not (0.0 <= offset_value < float("inf")):
+                raise XISFError(
+                    "Image offset must be a finite, non-negative number,"
+                    f" got {offset!r}"
+                )
+            if offset_value:
+                im_attrs["offset"] = str(offset_value)
+
         im_data_block, data_size, codec_str = _serialize_data_block(
             im_data, im_attrs, codec, level, shuffle
         )
