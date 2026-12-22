@@ -683,7 +683,9 @@ def test_uuid_is_omitted_when_absent(tmp_path, value):
         ("urn:uuid:" + V4, "canonical form"),
         ("not-a-uuid", "canonical form"),
         (12345, "canonical form"),
-        (str(uuid.uuid1()), "not a version 4"),
+        # A fixed version-1 UUID: uuid.uuid1() would change the test ID on
+        # every collection, so an IDE could not rerun the test it discovered
+        ("c5c93b6d-9072-1e85-9548-1a5391377683", "not a version 4"),
         ("c5c93b6d-9072-4e85-c548-1a5391377683", "not a version 4"),  # wrong variant
     ],
 )
