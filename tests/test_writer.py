@@ -9,10 +9,13 @@ Relevant spec sections:
   10.6    compression subblocks; 10.6.1 uncompressed subblocks
   11.4.1  XISF:CompressionCodecs and XISF:CompressionLevel
   11.5.1  geometry is dim1:...:dimN:channel-count, dim1 being the X-axis
-  11.5.2  image id, bounds, colorSpace and offset
+  11.5.1  imageType, one of the literals of Table 12
+  11.5.1  bounds, required for floating point images
+  11.5.2  image id, colorSpace, offset, orientation and uuid
 """
 
 import hashlib
+import uuid
 import zlib
 from datetime import datetime, timedelta, timezone
 
@@ -21,7 +24,7 @@ import numpy as np
 import pytest
 import zstandard
 
-from xisf import XISF, XISFError
+from xisf import XISF, XISFError, XISFWarning
 
 from .conftest import (
     CODECS,
@@ -497,3 +500,209 @@ def test_invalid_subblock_arguments_are_refused(tmp_path, kwargs, match):
 def test_subblock_arguments_are_ignored_without_compression(tmp_path):
     path = write(tmp_path, ramp_image(), subblock_size=0, threads=0)
     assert written_image(path).get("compression") is None
+
+
+# --------------------------------------------------------------------------
+# Image type (spec 11.5.1)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("image_type", XISF._image_types)
+def test_image_type_round_trips(tmp_path, image_type):
+    im = sample_image(channels=1, dtype=np.uint8)
+    path = write(tmp_path, im, image_metadata={"imageType": image_type})
+    assert written_image(path).get("imageType") == image_type
+    assert XISF(str(path)).get_images_metadata()[0]["imageType"] == image_type
+
+
+def test_image_type_is_omitted_when_absent(tmp_path):
+    assert written_image(write(tmp_path, sample_image())).get("imageType") is None
+
+
+def test_image_type_survives_a_read_write_cycle(tmp_path):
+    """The reader stores the attribute under the key write() takes."""
+    first = write(tmp_path, ramp_image(), image_metadata={"imageType": "MasterLight"})
+    x = XISF(str(first))
+    second = tmp_path / "second.xisf"
+    XISF.write(str(second), x.read_image(0), image_metadata=x.get_images_metadata()[0])
+    assert written_image(second).get("imageType") == "MasterLight"
+
+
+@pytest.mark.parametrize("image_type", ["light", "LIGHT", "Master Light", "Science", "", 3])
+def test_invalid_image_type_is_refused(tmp_path, image_type):
+    with pytest.raises(XISFError, match="not a valid imageType value"):
+        write(tmp_path, sample_image(), image_metadata={"imageType": image_type})
+
+
+@pytest.mark.parametrize("image_type", ["BinaryRejectionMapHigh", "BinaryRejectionMapLow"])
+def test_binary_rejection_map_should_be_uint8(tmp_path, image_type):
+    im = sample_image(channels=1, dtype=np.uint16)
+    with pytest.warns(XISFWarning, match="8-bit unsigned integer"):
+        path = write(tmp_path, im, image_metadata={"imageType": image_type})
+    assert written_image(path).get("imageType") == image_type
+
+
+# --------------------------------------------------------------------------
+# bounds (spec 11.5.1)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "dtype,bounds,written",
+    [
+        (np.float32, None, "0:1"),  # required for float images, [0, 1] assumed
+        (np.float64, "0:65535", "0:65535"),
+        (np.float32, (-0.5, 2.25), "-0.5:2.25"),
+        (np.float32, "0.0:1.0", "0:1"),
+        (np.uint16, None, None),
+        (np.uint16, "0:65535", None),  # the default range should not be specified
+        (np.uint8, (0, 255), None),
+        (np.uint16, "0:4095", "0:4095"),  # e.g. a 12-bit sensor
+        (np.uint32, "100:200", "100:200"),
+    ],
+)
+def test_bounds_are_written(tmp_path, dtype, bounds, written):
+    im = sample_image(dtype=dtype)
+    meta = {} if bounds is None else {"bounds": bounds}
+    path = write(tmp_path, im, image_metadata=meta)
+    assert written_image(path).get("bounds") == written
+
+
+@pytest.mark.parametrize(
+    "bounds", ["1:0", "1:1", "0:inf", "nan:1", "0:1:2", "a:b", "0", (0,), (0, 1, 2), 5]
+)
+def test_invalid_bounds_are_refused(tmp_path, bounds):
+    with pytest.raises(XISFError, match="Image bounds"):
+        write(tmp_path, ramp_image(), image_metadata={"bounds": bounds})
+
+
+# --------------------------------------------------------------------------
+# colorSpace (spec 11.5.2, Table 14)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "channels,color_space",
+    [(3, "CIELab"), (3, "RGB"), (4, "RGB"), (4, "CIELab"), (1, "Gray"), (2, "Gray")],
+)
+def test_color_space_is_written(tmp_path, channels, color_space):
+    im = sample_image(channels=channels)
+    # Only 1 or 3 trailing channels are inferred, so the layout is given
+    path = write(tmp_path, im, image_metadata={"colorSpace": color_space}, pixel_storage="normal")
+    assert written_image(path).get("colorSpace") == color_space
+    np.testing.assert_array_equal(XISF(str(path)).read_image(0), im)
+
+
+@pytest.mark.parametrize("channels,expected", [(1, "Gray"), (3, "RGB"), (4, "Gray")])
+def test_color_space_is_derived_when_absent(tmp_path, channels, expected):
+    path = write(tmp_path, sample_image(channels=channels), pixel_storage="normal")
+    assert written_image(path).get("colorSpace") == expected
+
+
+@pytest.mark.parametrize(
+    "channels,color_space,match",
+    [
+        (3, "rgb", "not a valid colorSpace"),
+        (3, "Lab", "not a valid colorSpace"),
+        (1, "RGB", "3 nominal channels"),
+        (2, "CIELab", "3 nominal channels"),
+    ],
+)
+def test_invalid_color_space_is_refused(tmp_path, channels, color_space, match):
+    with pytest.raises(XISFError, match=match):
+        write(
+            tmp_path, sample_image(channels=channels), pixel_storage="normal",
+            image_metadata={"colorSpace": color_space},
+        )
+
+
+def test_gray_color_space_for_three_channels_warns(tmp_path):
+    with pytest.warns(XISFWarning, match="two alpha channels"):
+        path = write(tmp_path, sample_image(channels=3), image_metadata={"colorSpace": "Gray"})
+    assert written_image(path).get("colorSpace") == "Gray"
+
+
+# --------------------------------------------------------------------------
+# orientation (spec 11.5.2)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("orientation", XISF._orientations)
+def test_orientation_round_trips(tmp_path, orientation):
+    im = sample_image()
+    path = write(tmp_path, im, image_metadata={"orientation": orientation})
+    x = XISF(str(path))
+    assert x.get_images_metadata()[0]["orientation"] == orientation
+    # The data are written, and read, as given: orientation is only a hint
+    np.testing.assert_array_equal(x.read_image(0), im)
+
+
+@pytest.mark.parametrize("orientation", ["270", "-180", "flip;90", "90; flip", 90, ""])
+def test_invalid_orientation_is_refused(tmp_path, orientation):
+    with pytest.raises(XISFError, match="not a valid orientation"):
+        write(tmp_path, sample_image(), image_metadata={"orientation": orientation})
+
+
+def test_orientation_is_omitted_when_absent(tmp_path):
+    assert written_image(write(tmp_path, sample_image())).get("orientation") is None
+
+
+# --------------------------------------------------------------------------
+# uuid (spec 11.5.2)
+# --------------------------------------------------------------------------
+
+V4 = "c5c93b6d-9072-4e85-9548-1a5391377683"  # the example of the spec
+
+
+@pytest.mark.parametrize("value", [V4, V4.upper(), uuid.UUID(V4)])
+def test_uuid_is_written_in_canonical_lowercase_form(tmp_path, value):
+    path = write(tmp_path, sample_image(), image_metadata={"uuid": value})
+    assert XISF(str(path)).get_images_metadata()[0]["uuid"] == V4
+
+
+def test_uuid_true_generates_a_version_4_uuid(tmp_path):
+    first = written_image(write(tmp_path, sample_image(), image_metadata={"uuid": True})).get("uuid")
+    second_path = tmp_path / "second.xisf"
+    XISF.write(str(second_path), sample_image(), image_metadata={"uuid": True})
+    second = written_image(second_path).get("uuid")
+    assert uuid.UUID(first).version == 4 and str(uuid.UUID(first)) == first
+    assert first != second
+
+
+@pytest.mark.parametrize("value", [None, False])
+def test_uuid_is_omitted_when_absent(tmp_path, value):
+    path = write(tmp_path, sample_image(), image_metadata={"uuid": value})
+    assert written_image(path).get("uuid") is None
+
+
+@pytest.mark.parametrize(
+    "value,match",
+    [
+        ("{" + V4 + "}", "canonical form"),
+        (V4.replace("-", ""), "canonical form"),
+        ("urn:uuid:" + V4, "canonical form"),
+        ("not-a-uuid", "canonical form"),
+        (12345, "canonical form"),
+        (str(uuid.uuid1()), "not a version 4"),
+        ("c5c93b6d-9072-4e85-c548-1a5391377683", "not a version 4"),  # wrong variant
+    ],
+)
+def test_invalid_uuid_is_refused(tmp_path, value, match):
+    with pytest.raises(XISFError, match=match):
+        write(tmp_path, sample_image(), image_metadata={"uuid": value})
+
+
+def test_optional_attributes_survive_a_read_write_cycle(tmp_path):
+    meta = {
+        "imageType": "MasterFlat",
+        "bounds": "0:4",
+        "colorSpace": "CIELab",
+        "orientation": "-90;flip",
+        "uuid": V4,
+    }
+    first = write(tmp_path, ramp_image(), image_metadata=meta)
+    x = XISF(str(first))
+    second = tmp_path / "second.xisf"
+    XISF.write(str(second), x.read_image(0), image_metadata=x.get_images_metadata()[0])
+    image = written_image(second)
+    assert {k: image.get(k) for k in meta} == meta

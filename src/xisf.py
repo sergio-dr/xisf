@@ -38,6 +38,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import ast
+import uuid as uuid_lib
 
 
 class XISFWarning(UserWarning):
@@ -904,11 +905,37 @@ class XISF:
               im_data.astype(im_data.dtype.newbyteorder("=")).
             creator_app: string for XISF:CreatorApplication file property (defaults to python version in None provided)
             image_metadata: dict with the same structure described for m_i in get_images_metadata().
-              Only 'id', 'offset', 'FITSKeywords' and 'XISFProperties' keys are actually written.
+              Only 'id', 'offset', 'imageType', 'bounds', 'colorSpace', 'orientation', 'uuid',
+              'FITSKeywords' and 'XISFProperties' keys are actually written.
               The 'id' defaults to 'image' and shall match [_a-zA-Z][_a-zA-Z0-9]* (spec 11.5.2), an
               invalid one raises XISFError. The 'offset' key is the optional Image offset
               attribute (a non-negative floating point pedestal, spec 11.5.2); it is omitted
-              when zero or absent. The rest of the keys, such as 'geometry', 'sampleFormat'
+              when zero or absent. The 'imageType' key is the Image imageType attribute
+              (spec 11.5.1), one of 'Bias', 'Dark', 'Flat', 'Light', 'MasterBias',
+              'MasterDark', 'MasterFlat', 'MasterLight', 'DefectMap', 'RejectionMapHigh',
+              'RejectionMapLow', 'BinaryRejectionMapHigh', 'BinaryRejectionMapLow',
+              'SlopeMap' or 'WeightMap'; any other value raises XISFError. The spec makes
+              it mandatory for raw bias, dark, flat and light frames, and strongly
+              recommends it for every other type, so pass it whenever the type is
+              known; it is omitted when absent. A binary rejection map should be a
+              uint8 image, and any other dtype is written with an XISFWarning.
+              'bounds' is the representable range (spec 11.5.1), as 'lower:upper' text or a
+              (lower, upper) pair of finite numbers with lower < upper. It is required for
+              float images, for which '0:1' is written when it is absent; for an integer
+              image it is written only when it differs from the default [0, 2^k - 1].
+              'colorSpace' is 'Gray', 'RGB' or 'CIELab' (spec 11.5.2), and defaults to RGB
+              for exactly 3 channels and Gray otherwise. RGB and CIELab need at least 3
+              channels, and channels beyond the nominal ones are alpha channels (spec
+              8.5.1), so 4 channels with 'RGB' are RGB plus alpha; 'Gray' with exactly 3
+              channels is written with an XISFWarning, since it makes two of them alpha.
+              'orientation' is one of '0', 'flip', '90', '90;flip', '-90', '-90;flip',
+              '180' or '180;flip' (spec 11.5.2); it describes im_data as given, so drop it
+              if the data were reoriented. 'uuid' is a version 4 UUID in canonical form,
+              as text or a uuid.UUID, or True to generate a new one (spec 11.5.2); a
+              uuid read from another file identifies that image, so pass True instead
+              when writing a different image. Invalid values of any of these keys raise
+              XISFError.
+              The rest of the keys, such as 'geometry', 'sampleFormat'
               and 'pixelStorage', are derived from im_data and ignored.
             xisf_metadata: file metadata, dict with the same structure returned by get_file_metadata()
             codec: compression codec ('zlib', 'lz4', 'lz4hc' or 'zstd'), or None to disable compression
@@ -1257,6 +1284,44 @@ class XISF:
                 )
             if offset_value:
                 im_attrs["offset"] = str(offset_value)
+
+        # Image type (spec 11.5.1): mandatory for raw bias, dark, flat and light
+        # frames, and strongly recommended for every other type. Only the caller
+        # knows what the image is, so it is written when given and omitted
+        # otherwise.
+        image_type = image_metadata.get("imageType")
+        if image_type is not None:
+            XISF._validate_image_type(image_type, im_data.dtype)
+            im_attrs["imageType"] = image_type
+
+        # Representable range (spec 11.5.1): required for floating point
+        # images, for which [0, 1] is assumed unless given, and written for an
+        # integer image only when it differs from the default [0, 2^k - 1]
+        bounds = XISF._image_bounds(image_metadata.get("bounds"), im_data.dtype)
+        if bounds is None:
+            im_attrs.pop("bounds", None)
+        else:
+            im_attrs["bounds"] = bounds
+
+        # Color space (spec 11.5.2), derived from the channel count unless given
+        color_space = image_metadata.get("colorSpace")
+        if color_space is not None:
+            XISF._validate_color_space(color_space, channels)
+            im_attrs["colorSpace"] = color_space
+
+        # Orientation (spec 11.5.2): how the image should be rotated and/or
+        # flipped to be represented visually. It describes the data as given,
+        # which write() never reorients.
+        orientation = image_metadata.get("orientation")
+        if orientation is not None:
+            XISF._validate_orientation(orientation)
+            im_attrs["orientation"] = orientation
+
+        # UUID (spec 11.5.2): a version 4 UUID, in canonical form. True
+        # generates a new one.
+        image_uuid = image_metadata.get("uuid")
+        if image_uuid is not None and image_uuid is not False:
+            im_attrs["uuid"] = XISF._image_uuid(image_uuid)
 
         im_data_block, data_size, codec_str = _serialize_data_block(
             im_data, im_attrs, codec, level, shuffle
@@ -1688,6 +1753,178 @@ class XISF:
             c.isascii() and (c.isdigit() or ("A" <= c <= "Z") or c in "_-")
             for c in name
         )
+
+    # Values of the imageType attribute (spec 11.5.1, Table 12). They are
+    # literals, with no alternate names.
+    _image_types = (
+        "Bias",
+        "Dark",
+        "Flat",
+        "Light",
+        "MasterBias",
+        "MasterDark",
+        "MasterFlat",
+        "MasterLight",
+        "DefectMap",
+        "RejectionMapHigh",
+        "RejectionMapLow",
+        "BinaryRejectionMapHigh",
+        "BinaryRejectionMapLow",
+        "SlopeMap",
+        "WeightMap",
+    )
+
+    @staticmethod
+    def _validate_image_type(image_type, dtype):
+        """Check an imageType value against Table 12 of spec 11.5.1.
+
+        type-spec shall be one of the literals of Table 12, so anything else
+        raises, case included: a value such as 'light' would be written into a
+        unit that no conforming decoder could interpret. A binary rejection map
+        is an integer image that should be generated as an 8-bit unsigned
+        integer image (spec 11.5.1), so any other sample format is written as
+        given, but with an XISFWarning.
+        """
+        if image_type not in XISF._image_types:
+            raise XISFError(
+                f"Image type {image_type!r} is not a valid imageType value: it"
+                f" shall be one of {', '.join(XISF._image_types)}"
+                f" (XISF 1.0 spec, section 11.5.1, Table 12)"
+            )
+        if image_type.startswith("BinaryRejectionMap") and dtype != np.uint8:
+            warnings.warn(
+                f"A {image_type} image should be generated as an 8-bit unsigned"
+                f" integer image (XISF 1.0 spec, section 11.5.1), but the image"
+                f" data is {dtype}",
+                XISFWarning,
+            )
+
+    # Values of the colorSpace attribute (spec 11.5.2, Table 14), each with the
+    # number of nominal channels that defines it. Channels beyond the nominal
+    # ones are alpha channels (spec 8.5.1).
+    _color_spaces = {"Gray": 1, "RGB": 3, "CIELab": 3}
+
+    @staticmethod
+    def _validate_color_space(color_space, channels):
+        """Check a colorSpace value against Table 14 of spec 11.5.2.
+
+        RGB and CIELab are defined over three nominal channels, so an image with
+        fewer cannot be in either and raises. A Gray image of exactly three
+        channels is valid, as one nominal channel and two alpha channels (spec
+        8.5.1), but it is far more often the metadata of a grayscale image passed
+        along with RGB data, so it is written with an XISFWarning.
+        """
+        if color_space not in XISF._color_spaces:
+            raise XISFError(
+                f"Color space {color_space!r} is not a valid colorSpace value: it"
+                f" shall be one of {', '.join(XISF._color_spaces)}"
+                f" (XISF 1.0 spec, section 11.5.2, Table 14)"
+            )
+        nominal = XISF._color_spaces[color_space]
+        if channels < nominal:
+            raise XISFError(
+                f"The {color_space} color space has {nominal} nominal channels,"
+                f" but the image has {channels}"
+                f" (XISF 1.0 spec, sections 8.5.1 and 11.5.2)"
+            )
+        if color_space == "Gray" and channels == 3:
+            warnings.warn(
+                "colorSpace 'Gray' given for a 3-channel image, which is written"
+                " as one grayscale channel and two alpha channels (XISF 1.0 spec,"
+                " section 8.5.1). Drop the colorSpace key to write it as RGB.",
+                XISFWarning,
+            )
+
+    # Values of the orientation attribute (spec 11.5.2): a rotation, applied
+    # first, optionally followed by a horizontal flip
+    _orientations = ("0", "flip", "90", "90;flip", "-90", "-90;flip", "180", "180;flip")
+
+    @staticmethod
+    def _validate_orientation(orientation):
+        """Check an orientation value against the literals of spec 11.5.2."""
+        if orientation not in XISF._orientations:
+            raise XISFError(
+                f"Orientation {orientation!r} is not a valid orientation value: it"
+                f" shall be one of {', '.join(XISF._orientations)}"
+                f" (XISF 1.0 spec, section 11.5.2)"
+            )
+
+    _uuid_re = re.compile(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    )
+
+    @staticmethod
+    def _image_uuid(value):
+        """Return the uuid attribute for an image, as a canonical lowercase string.
+
+        It shall be the plain text, canonical form of a version 4 UUID (spec
+        11.5.2), so anything else raises. True generates a new one with
+        uuid.uuid4(), which draws from os.urandom(), a high-entropy source. A
+        uuid.UUID object is accepted as well as its text.
+        """
+        if value is True:
+            return str(uuid_lib.uuid4())
+        if isinstance(value, uuid_lib.UUID):
+            parsed = value
+        elif isinstance(value, str) and XISF._uuid_re.fullmatch(value):
+            parsed = uuid_lib.UUID(value)
+        else:
+            raise XISFError(
+                f"Image uuid {value!r} is not a UUID in canonical form"
+                f" (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx), as XISF 1.0 spec, section"
+                f" 11.5.2 requires. Pass True to generate one."
+            )
+        if parsed.version != 4 or parsed.variant != uuid_lib.RFC_4122:
+            raise XISFError(
+                f"Image uuid {value!r} is not a version 4 UUID, as XISF 1.0 spec,"
+                f" section 11.5.2 requires. Pass True to generate one."
+            )
+        return str(parsed)
+
+    @staticmethod
+    def _format_bound(value):
+        # Integral values are written without a fractional part, as in "0:1";
+        # repr() gives the shortest text that reads back as the same float
+        return str(int(value)) if value.is_integer() else repr(value)
+
+    @staticmethod
+    def _image_bounds(bounds, dtype):
+        """Return the bounds attribute for an image of the given dtype, or None.
+
+        bounds is the 'lower:upper' text of the attribute (as the reader returns
+        it), a (lower, upper) pair of numbers, or None. The attribute is required
+        for floating point images (spec 11.5.1), so [0, 1] is assumed for them
+        when none is given. An integer image has the default range [0, 2^k - 1],
+        for which bounds should not be specified, so it is omitted in that case.
+        The lower bound is the black point and the upper bound the white point,
+        so they shall be finite and lower < upper.
+        """
+        is_float = dtype.kind == "f"
+        if bounds is None:
+            return "0:1" if is_float else None
+        try:
+            if isinstance(bounds, str):
+                parts = bounds.split(":")
+                if len(parts) != 2:
+                    raise ValueError
+                lower, upper = (float(part) for part in parts)
+            else:
+                lower, upper = bounds
+                lower, upper = float(lower), float(upper)
+        except (TypeError, ValueError):
+            raise XISFError(
+                f"Image bounds {bounds!r} shall be 'lower:upper' or a (lower, upper)"
+                f" pair of numbers (XISF 1.0 spec, section 11.5.1)"
+            ) from None
+        if not (np.isfinite(lower) and np.isfinite(upper) and lower < upper):
+            raise XISFError(
+                f"Image bounds {bounds!r} shall be finite, with the lower bound (the"
+                f" black point) below the upper bound (the white point) (XISF 1.0"
+                f" spec, section 11.5.1)"
+            )
+        if not is_float and (lower, upper) == (0.0, float(2 ** (8 * dtype.itemsize) - 1)):
+            return None
+        return f"{XISF._format_bound(lower)}:{XISF._format_bound(upper)}"
 
     @staticmethod
     def _validate_image_id(image_id):
