@@ -33,7 +33,9 @@ import zlib  # https://docs.python.org/3/library/zlib.html
 import zstandard  # https://python-zstandard.readthedocs.io/en/stable/
 import base64
 import sys
+import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import ast
 
@@ -69,7 +71,8 @@ class XISF:
         - Support all standard compression codecs defined in this specification for decompression
           (zlib/lz4[hc]/zstd + byte shuffling)
         - Compressed data blocks divided into subblocks (subblocks attribute, spec 10.6),
-          including the uncompressed subblocks of spec 10.6.1 (XISF 1.0 Revision 2)
+          including the uncompressed subblocks of spec 10.6.1 (XISF 1.0 Revision 2),
+          decompressed in parallel
         - Verification of the SHA-1, SHA-256 and SHA-512 checksums that a baseline
           decoder shall support (spec 7.2), and of the optional SHA3-256 and
           SHA3-512 ones. A compressed block is verified before it is decompressed
@@ -78,6 +81,10 @@ class XISF:
         - Single image core element with an attached data block
         - Support all standard compression codecs defined in this specification for decompression
           (zlib/lz4[hc]/zstd + byte shuffling)
+        - Compressed data blocks divided into subblocks (4 MiB by default, spec 10.6),
+          compressed in parallel, with incompressible subblocks stored uncompressed
+          (spec 10.6.1). Decoders that do not implement Revision 2 or newer of the
+          spec may fail to read them: pass subblock_size=None to write for them.
         - SHA-1 checksums of every data block by default, with any of the five
           algorithms of spec 10.5 available and checksums disableable
     - "Atomic" properties (scalar types, String, TimePoint), Vector and Matrix (e.g. astrometric
@@ -155,7 +162,7 @@ class XISF:
     _block_alignment_size = 4096
     _max_inline_block_size = 3072
 
-    def __init__(self, fname, verify_checksums=True):
+    def __init__(self, fname, verify_checksums=True, threads=None):
         """Opens a XISF file and extract its metadata. To get the metadata and the images, see get_file_metadata(),
         get_images_metadata() and read_image().
         Args:
@@ -171,6 +178,10 @@ class XISF:
               that declares both a compression and a checksum that does not
               match always raises XISFError, because decompressing data known
               to be altered returns wrong pixels without reporting an error.
+            threads: number of threads decompressing the subblocks of a compressed
+              data block concurrently (spec 10.6), or None (the default) for
+              os.cpu_count(). A block without a subblocks attribute is a single
+              subblock, and is always decompressed by the calling thread.
 
         Returns:
             XISF object.
@@ -180,7 +191,12 @@ class XISF:
                 f"verify_checksums must be a bool, got"
                 f" {type(verify_checksums).__name__}"
             )
+        if threads is not None and (
+            isinstance(threads, bool) or not isinstance(threads, int) or threads <= 0
+        ):
+            raise XISFError(f"threads must be a positive integer or None, got {threads!r}")
         self._verify_checksums = verify_checksums
+        self._threads = threads
         self._fname = fname
         self._headerlength = None
         self._xisf_header = None
@@ -574,7 +590,7 @@ class XISF:
         # block is verified as the compressed data (spec 10.6.1)
         self._verify_data_block_checksum(data, elem, self._block_owner(elem))
         if "compression" in elem:
-            data = XISF._decompress(data, elem)
+            data = XISF._decompress(data, elem, self._threads)
 
         return data
 
@@ -591,7 +607,7 @@ class XISF:
         # Verified as the serialized block, before decompression (spec 10.6.1)
         self._verify_data_block_checksum(data, elem, self._block_owner(elem))
         if "compression" in elem:
-            data = XISF._decompress(data, elem)
+            data = XISF._decompress(data, elem, self._threads)
 
         return data
 
@@ -867,6 +883,8 @@ class XISF:
         level=None,
         pixel_storage=None,
         checksum="sha-1",
+        subblock_size=4 * 1024 * 1024,
+        threads=None,
     ):
         """Writes an image (numpy array) to a XISF file. Compression may be requested but it only
         will be used if it actually reduces the data size.
@@ -922,6 +940,23 @@ class XISF:
               block, so for a compressed block it is the digest of the compressed
               data (spec 10.6.1), and the algorithms applied are listed in the
               XISF:ChecksumAlgorithms file property.
+            subblock_size: uncompressed length in bytes of the compression
+              subblocks the image data block is divided into (spec 10.6), 4 MiB
+              by default. Ignored if codec is None. Byte shuffling, if requested,
+              is applied to the whole block before its division into subblocks.
+              Each subblock is compressed independently, so they can be
+              compressed in parallel, and a subblock that compression does not
+              shorten is stored uncompressed (spec 10.6.1). A block no longer
+              than subblock_size is written as a single block, without a
+              subblocks attribute. None disables subblocks: the whole block is
+              compressed at once and threads is ignored.
+              Compatibility: the uncompressed subblocks written here are defined
+              by Revision 2 of the XISF 1.0 spec (10.6.1), and decoders that do
+              not implement Revision 2 or newer may fail to read them. Pass
+              subblock_size=None to write files for such decoders.
+            threads: number of threads compressing subblocks concurrently, or
+              None (the default) for os.cpu_count(). Ignored if codec or
+              subblock_size is None. The output does not depend on it.
         Returns:
             bytes_written: the total number of bytes written into the output file.
             codec: The codec actually used, i.e., None if compression did not reduce the data block size so
@@ -929,6 +964,8 @@ class XISF:
 
         """
         checksum_algorithm = XISF._validate_checksum_algorithm(checksum)
+        if codec is not None:
+            XISF._validate_subblock_args(codec, subblock_size, threads)
 
         if image_metadata is None:
             image_metadata = {}
@@ -1005,33 +1042,49 @@ class XISF:
         def _serialize_data_block(data, attr_dict, codec, level, shuffle):
             data_block = data.tobytes()
             uncompressed_size = data.nbytes
-            codec_str = codec
 
             if codec is None:
-                data_size = uncompressed_size
+                return data_block, uncompressed_size, None
+
+            # Byte shuffling applies to the entire data block, before its
+            # division into subblocks (spec 10.6)
+            shuffled = XISF._shuffle(data_block, data.itemsize) if shuffle else data_block
+            if subblock_size is not None and uncompressed_size > subblock_size:
+                stored, lengths = XISF._compress_subblocks(
+                    shuffled, codec, level, subblock_size, threads
+                )
             else:
-                compressed_block = XISF._compress(data_block, codec, level, shuffle, data.itemsize)
-                compressed_size = len(compressed_block)
+                if codec in ("lz4", "lz4hc") and uncompressed_size > XISF._lz4_max_input_size:
+                    raise XISFError(
+                        f"The image data block has {uncompressed_size} bytes, more than"
+                        f" the {codec} codec can compress at once"
+                        f" ({XISF._lz4_max_input_size} bytes): pass a subblock_size to"
+                        f" divide it into compression subblocks (spec 10.6)"
+                    )
+                compressed = XISF._compress_subblock(shuffled, codec, level)
+                stored, lengths = [compressed], None
+            compressed_size = sum(len(b) for b in stored)
 
-                if compressed_size < uncompressed_size:
-                    # The ideal situation, compressing actually reduces size
-                    data_block, data_size = compressed_block, compressed_size
+            if compressed_size >= uncompressed_size:
+                # If there's no gain in compressing, just discard the compressed block,
+                # and write it without a compression attribute (spec 10.6.1).
+                # See https://pixinsight.com/forum.old/index.php?topic=10942.msg68043#msg68043
+                # (In fact, PixInsight will show garbage image data if the data block is
+                # compressed but the uncompressed size is smaller)
+                return data_block, uncompressed_size, None
 
-                    # Add 'compression' image attribute: (codec:uncompressed-size[:item-size])
-                    if shuffle:
-                        codec_str += "+sh"
-                        attr_dict["compression"] = f"{codec_str}:{uncompressed_size}:{data.itemsize}"
-                    else:
-                        attr_dict["compression"] = f"{codec}:{uncompressed_size}"
-                else:
-                    # If there's no gain in compressing, just discard the compressed block
-                    # See https://pixinsight.com/forum.old/index.php?topic=10942.msg68043#msg68043
-                    # (In fact, PixInsight will show garbage image data if the data block is
-                    # compressed but the uncompressed size is smaller)
-                    data_size = uncompressed_size
-                    codec_str = None
-
-            return data_block, data_size, codec_str
+            # Add 'compression' image attribute: (codec:uncompressed-size[:item-size])
+            if shuffle:
+                codec_str = codec + "+sh"
+                attr_dict["compression"] = f"{codec_str}:{uncompressed_size}:{data.itemsize}"
+            else:
+                codec_str = codec
+                attr_dict["compression"] = f"{codec}:{uncompressed_size}"
+            # Subblocks are stored contiguously, in the order the subblocks
+            # attribute describes them (spec 10.6)
+            if lengths is not None:
+                attr_dict["subblocks"] = ":".join(f"{c},{u}" for c, u in lengths)
+            return b"".join(stored), compressed_size, codec_str
 
         # Overwrites/creates XISF metadata
         def _update_xisf_metadata(creator_app, blk_sz, max_inline_blk_sz, codec_str, level):
@@ -2129,7 +2182,7 @@ class XISF:
 
     # LZ4/zlib/zstd decompression
     @staticmethod
-    def _decompress(data, elem):
+    def _decompress(data, elem, threads=None):
         # (codec, uncompressed-size, item-size); item-size is None if not using byte shuffling
         codec, uncompressed_size, item_size = elem["compression"]
 
@@ -2164,13 +2217,18 @@ class XISF:
             )
 
         # Subblocks are stored contiguously, in the order given by the subblocks
-        # attribute, and each one is compressed independently (spec 10.6)
+        # attribute, and each one is compressed independently (spec 10.6), so
+        # they are decompressed in parallel. The codec libraries release the GIL.
         view = memoryview(data)
-        chunks = []
+        pieces = []
         offset = 0
         for i, (c, u) in enumerate(subblocks):
-            stored = view[offset:offset + c]
+            pieces.append((i, c, u, view[offset:offset + c]))
             offset += c
+        n = len(subblocks)
+
+        def _decode(piece):
+            i, c, u, stored = piece
             if c == u:
                 # An uncompressed subblock stores its data unmodified (spec
                 # 10.6.1). Encoders implementing earlier revisions of the spec
@@ -2192,7 +2250,7 @@ class XISF:
                         chunk = XISF._decompress_subblock(codec, stored, u)
                     except XISF._codec_errors:
                         pass
-                chunks.append(chunk if chunk is not None and len(chunk) == u else stored)
+                return chunk if chunk is not None and len(chunk) == u else stored
             else:
                 # Every other subblock shall be decompressed, including those
                 # longer than their uncompressed data, which encoders implementing
@@ -2203,17 +2261,28 @@ class XISF:
                 except XISF._codec_errors as e:
                     raise XISFError(
                         f"{owner} has an invalid compressed data block: subblock"
-                        f" {i + 1} of {len(subblocks)} cannot be decompressed"
+                        f" {i + 1} of {n} cannot be decompressed"
                         f" with the {codec} codec: {e}"
                     ) from e
                 if len(chunk) != u:
                     raise XISFError(
                         f"{owner} has an invalid compressed data block: subblock"
-                        f" {i + 1} of {len(subblocks)} decompresses to"
+                        f" {i + 1} of {n} decompresses to"
                         f" {len(chunk)} bytes instead of its uncompressed length of"
                         f" {u} bytes (XISF 1.0 spec, section 10.6.1)"
                     )
-                chunks.append(chunk)
+                return chunk
+
+        if threads is None:
+            threads = os.cpu_count() or 1
+        threads = min(threads, n)
+        if threads > 1:
+            # map() returns the results in storage order and re-raises the
+            # exception of the first subblock that failed, as a serial loop would
+            with ThreadPoolExecutor(max_workers=threads) as executor:
+                chunks = list(executor.map(_decode, pieces))
+        else:
+            chunks = [_decode(piece) for piece in pieces]
         data = b"".join(chunks)
 
         # Byte shuffling is applied to the entire data block before its division
@@ -2255,25 +2324,93 @@ class XISF:
         abstract_level = 1 + round((native_level - min_level) * 99 / (max_level - min_level))
         return min(100, max(1, abstract_level))
 
-    # LZ4/zlib/zstd compression
+    # LZ4/zlib/zstd compression of a single compression subblock (or of a whole
+    # block written without subblocks). data is any bytes-like object, so that
+    # subblocks can be passed as memoryview slices of the block without copying.
+    # The three codec libraries release the GIL while compressing, which is what
+    # lets subblocks be compressed in parallel by a thread pool.
     @staticmethod
-    def _compress(data, codec, level=None, shuffle=False, itemsize=None):
-        compressed = XISF._shuffle(data, itemsize) if shuffle else data
-
+    def _compress_subblock(data, codec, level=None):
         if codec == "lz4hc":
             level = level if level is not None else XISF._compression_def_level["lz4hc"]
-            compressed = lz4.block.compress(
-                compressed, mode="high_compression", compression=level, store_size=False
+            return lz4.block.compress(
+                data, mode="high_compression", compression=level, store_size=False
             )
-        elif codec == "lz4":
-            compressed = lz4.block.compress(compressed, store_size=False)
-        elif codec == "zstd":
+        if codec == "lz4":
+            return lz4.block.compress(data, store_size=False)
+        if codec == "zstd":
             level = level if level is not None else XISF._compression_def_level["zstd"]
-            compressed = zstandard.compress(compressed, level=level)
-        elif codec == "zlib":
+            # One Zstandard frame per compression subblock (spec 10.6.10)
+            return zstandard.compress(data, level=level)
+        if codec == "zlib":
             level = level if level is not None else XISF._compression_def_level["zlib"]
-            compressed = zlib.compress(compressed, level=level)
-        else:
-            raise NotImplementedError(f"Unimplemented compression codec {codec}")
+            return zlib.compress(data, level=level)
+        raise NotImplementedError(f"Unimplemented compression codec {codec}")
 
-        return compressed
+    # LZ4/zlib/zstd compression of a whole block, without subblocks
+    @staticmethod
+    def _compress(data, codec, level=None, shuffle=False, itemsize=None):
+        data = XISF._shuffle(data, itemsize) if shuffle else data
+        return XISF._compress_subblock(data, codec, level)
+
+    # Largest input the LZ4 block format accepts (LZ4_MAX_INPUT_SIZE). A block
+    # or subblock larger than this cannot be compressed with lz4 or lz4hc.
+    _lz4_max_input_size = 0x7E000000
+
+    @staticmethod
+    def _validate_subblock_args(codec, subblock_size, threads):
+        """Validate the subblock_size and threads arguments of write()."""
+        if subblock_size is not None:
+            if isinstance(subblock_size, bool) or not isinstance(subblock_size, int):
+                raise XISFError(
+                    f"subblock_size must be a positive number of bytes or None, got"
+                    f" {subblock_size!r}"
+                )
+            if subblock_size <= 0:
+                raise XISFError(
+                    f"subblock_size must be a positive number of bytes, got {subblock_size}"
+                )
+            if codec in ("lz4", "lz4hc") and subblock_size > XISF._lz4_max_input_size:
+                raise XISFError(
+                    f"subblock_size {subblock_size} exceeds the largest block the {codec}"
+                    f" codec can compress ({XISF._lz4_max_input_size} bytes)"
+                )
+            if threads is not None and (
+                isinstance(threads, bool) or not isinstance(threads, int) or threads <= 0
+            ):
+                raise XISFError(
+                    f"threads must be a positive integer or None, got {threads!r}"
+                )
+
+    @staticmethod
+    def _compress_subblocks(data, codec, level, subblock_size, threads):
+        """Divide a (shuffled, if requested) block into subblocks and compress them.
+
+        Every subblock but the last has subblock_size uncompressed bytes. Each
+        one is compressed independently, in parallel when threads > 1, and a
+        subblock that compression does not shorten is stored unmodified, so that
+        every compressed subblock satisfies c < u (spec 10.6.1).
+
+        Returns:
+            (stored, lengths): the list of stored subblocks, in storage order, and
+            the list of their (compressed, uncompressed) lengths in bytes, which
+            is what the subblocks attribute describes (spec 10.6).
+        """
+        view = memoryview(data)
+        pieces = [view[i : i + subblock_size] for i in range(0, len(view), subblock_size)]
+
+        def _store(piece):
+            compressed = XISF._compress_subblock(piece, codec, level)
+            return compressed if len(compressed) < len(piece) else piece
+
+        if threads is None:
+            threads = os.cpu_count() or 1
+        threads = min(threads, len(pieces))
+        if threads > 1:
+            with ThreadPoolExecutor(max_workers=threads) as executor:
+                stored = list(executor.map(_store, pieces))
+        else:
+            stored = [_store(piece) for piece in pieces]
+
+        lengths = [(len(s), len(p)) for s, p in zip(stored, pieces)]
+        return stored, lengths

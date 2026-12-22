@@ -25,6 +25,7 @@ from .conftest import (
     image_attrs,
     noisy_image,
     planar_bytes,
+    write_image,
     write_monolithic,
 )
 
@@ -277,3 +278,39 @@ def test_embedded_string_property_with_subblocks(tmp_path):
     path = tmp_path / "t.xisf"
     write_monolithic(path, f"<Metadata>{prop}</Metadata>")
     assert XISF(str(path)).get_file_metadata()["S"]["value"] == text
+
+
+# --------------------------------------------------------------------------
+# Parallel decompression
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("threads", [None, 1, 3, 64])
+@pytest.mark.parametrize("codec", CODECS)
+def test_parallel_decompression_round_trips(tmp_path, codec, threads):
+    """Subblocks are decompressed concurrently and concatenated in storage order."""
+    im = noisy_image()
+    raw = XISF._shuffle(planar_bytes(im), ITEM)
+    stored, lengths = compress_each(split(raw, 9), codec)
+    path = image_file(tmp_path / "t.xisf", im, codec, stored, lengths, item_size=ITEM)
+    np.testing.assert_array_equal(XISF(path, threads=threads).read_image(0), im)
+
+
+@pytest.mark.parametrize("threads", [None, 1, 4])
+def test_parallel_decompression_reports_the_first_invalid_subblock(tmp_path, threads):
+    im = noisy_image(channels=1)
+    pieces = split(planar_bytes(im), 4)
+    stored, lengths = compress_each(pieces, "zlib")
+    for i in (1, 3):
+        stored[i] = b"not zlib data"
+        lengths[i] = (len(stored[i]), lengths[i][1])
+    path = image_file(tmp_path / "t.xisf", im, "zlib", stored, lengths)
+    with pytest.raises(XISFError, match="subblock 2 of 4 cannot be decompressed"):
+        XISF(path, threads=threads).read_image(0)
+
+
+@pytest.mark.parametrize("threads", [0, -2, 1.5, True, "4"])
+def test_invalid_threads_is_refused(tmp_path, threads):
+    path = write_image(tmp_path / "t.xisf", noisy_image())
+    with pytest.raises(XISFError, match="threads must be a positive integer"):
+        XISF(str(path), threads=threads)

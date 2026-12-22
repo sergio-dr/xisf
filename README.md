@@ -42,13 +42,14 @@ What's supported:
     - multiple Image core elements from a monolithic XISF file
     - Support all standard compression codecs defined in this specification for decompression 
       (zlib/lz4[hc]/zstd + byte shuffling)
-    - Compressed data blocks divided into subblocks (subblocks attribute, spec 10.6), including the uncompressed subblocks of spec 10.6.1 (XISF 1.0 Revision 2). Each compressed subblock is verified to decompress to exactly its uncompressed length.
+    - Compressed data blocks divided into subblocks (subblocks attribute, spec 10.6), including the uncompressed subblocks of spec 10.6.1 (XISF 1.0 Revision 2). Each compressed subblock is verified to decompress to exactly its uncompressed length. Subblocks are decompressed in parallel.
     - Verification of the SHA-1, SHA-256 and SHA-512 checksums that a baseline decoder shall support (spec 7.2), and of the optional SHA3-256 and SHA3-512 ones. A compressed block is verified before it is decompressed (spec 10.6.1), and a failed verification of a compressed block always raises, even with `verify_checksums=False`, because lz4 and zstd decompress altered data into silently wrong pixels.
     - Unsupported objects are reported and left unavailable without making the rest of the file unreachable (spec 7). An unreadable image keeps its slot in get_images_metadata() so that the indices of the following images do not shift, and read_image() raises XISFError with the reason.
 - Encoding:
     - Single image core element with an attached data block
     - Support all standard compression codecs defined in this specification for decompression 
       (zlib/lz4[hc]/zstd + byte shuffling)
+    - Compressed data blocks divided into subblocks (4 MiB by default, spec 10.6), compressed in parallel, with incompressible subblocks stored uncompressed (spec 10.6.1). Decoders that do not implement Revision 2 or newer of the spec may fail to read them, so pass `subblock_size=None` to write files for such decoders.
     - SHA-1 checksums of every data block by default, with any of the five algorithms of spec 10.5 available (can be disabled)
 - "Atomic" properties (scalar types, String, TimePoint), Vector and Matrix (e.g. astrometric solutions), including the alternate type names of spec 8.4.4.5 and 8.4.4.6 (ByteArray, IVector, UIVector, Vector, ByteMatrix, IMatrix, UIMatrix, Matrix)
 - Metadata and FITSKeyword core elements
@@ -93,7 +94,7 @@ The XISF format specification is available at https://pixinsight.com/doc/docs/XI
 #### \_\_init\_\_
 
 ```python
-def __init__(fname)
+def __init__(fname, verify_checksums=True, threads=None)
 ```
 
 Opens a XISF file and extract its metadata. To get the metadata and the images, see get_file_metadata(),
@@ -107,6 +108,9 @@ get_images_metadata() and read_image().
   blocks alike. When a digest does not match, the block is not made available and XISFError is raised; set to
   False to downgrade the failure to an XISFWarning and return the data anyway. Passing False does not disable
   the check that a compressed block is never decompressed after a failed verification (spec 10.6.1).
+- `threads` - number of threads decompressing the subblocks of a compressed data block concurrently (spec 10.6),
+  or None (the default) for os.cpu_count(). A block without a subblocks attribute is a single subblock, and is
+  always decompressed by the calling thread.
   
 
 **Returns**:
@@ -238,7 +242,7 @@ Convenience method for reading a file containing a single image.
 
 ```python
 @staticmethod
-def write(fname, im_data, creator_app=None, image_metadata=None, xisf_metadata=None, codec=None, shuffle=False, level=None, pixel_storage=None)
+def write(fname, im_data, creator_app=None, image_metadata=None, xisf_metadata=None, codec=None, shuffle=False, level=None, pixel_storage=None, checksum="sha-1", subblock_size=4 * 1024 * 1024, threads=None)
 ```
 
 Writes an image (numpy array) to a XISF file. Compression may be requested but it only
@@ -258,6 +262,8 @@ will be used if it actually reduces the data size.
 - `level` - codec-native compression level, or None for the codec default. For zlib, 0..9 (default: 6), where 0 requests no compression; for lz4hc, 1..12 (default: 9); for zstd, 1..22 (default: 3). Higher means more compression. Ignored for lz4, which has no compression level. The level is reported in the codec-independent XISF:CompressionLevel file property on the spec's 1..100 scale (spec 11.4.1).
 - `pixel_storage` - pixel storage model of im_data, using the spec naming (spec 8.5.3). 'planar' (channels first) means a (channels, \*dims) array, which is the 'channels_first' layout used by keras and TensorFlow; 'normal' (channels last) means a (\*dims, channels) array, which is the 'channels_last' layout used by numpy, matplotlib and most image tooling. When given, im_data must have at least two dimensions and the channel count is the leading axis for 'planar' or the trailing axis for 'normal'. Defaults to None, which infers the layout from the shape: a 3-D array with a trailing dimension of 1 or 3 is read as (dim1, dim2, channels),   one with a leading dimension of 1 or 3 as (channels, dim1, dim2), and anything else is treated as single-channel spatial dimensions.
 - `checksum` - the cryptographic hashing algorithm used for the checksum attribute of every data block written, one of 'sha-1' (the default, and the algorithm recommended by the spec), 'sha-256', 'sha-512', 'sha3-256' or 'sha3-512'. The alternate spellings without the hyphen are accepted too. True is the same as 'sha-1', and False or None writes no checksums. The digest is computed for the serialized block, so for a compressed block it is the digest of the compressed data (spec 10.6.1), and the algorithms applied are listed in the XISF:ChecksumAlgorithms file property.
+- `subblock_size` - uncompressed length in bytes of the compression subblocks the image data block is divided into (spec 10.6), 4 MiB by default. Ignored if codec is None. Byte shuffling, if requested, is applied to the whole block before its division into subblocks. Each subblock is compressed independently, so they can be compressed in parallel, and a subblock that compression does not shorten is stored uncompressed (spec 10.6.1). A block no longer than subblock_size is written as a single block, without a subblocks attribute. None disables subblocks: the whole block is compressed at once and threads is ignored. **Compatibility:** the uncompressed subblocks written here are defined by Revision 2 of the XISF 1.0 spec (10.6.1), and decoders that do not implement Revision 2 or newer may fail to read them. Pass `subblock_size=None` to write files for such decoders.
+- `threads` - number of threads compressing subblocks concurrently, or None (the default) for os.cpu_count(). Ignored if codec or subblock_size is None. The output does not depend on it.
 
 **Returns**:
 

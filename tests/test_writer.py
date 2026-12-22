@@ -6,21 +6,27 @@ Relevant spec sections:
   8.5.3   planar and normal pixel storage models
   9.5     structure of the XISF header
   10.4    byte order of data blocks
+  10.6    compression subblocks; 10.6.1 uncompressed subblocks
   11.4.1  XISF:CompressionCodecs and XISF:CompressionLevel
   11.5.1  geometry is dim1:...:dimN:channel-count, dim1 being the X-axis
   11.5.2  image id, bounds, colorSpace and offset
 """
 
+import hashlib
+import zlib
 from datetime import datetime, timedelta, timezone
 
+import lz4.block
 import numpy as np
 import pytest
+import zstandard
 
 from xisf import XISF, XISFError
 
 from .conftest import (
     CODECS,
     XML_DECL,
+    attached_block,
     find_element,
     planar_bytes,
     ramp_image,
@@ -361,3 +367,133 @@ def test_no_compression_metadata_without_a_compressed_block(tmp_path, codec):
     meta = XISF(str(path)).get_file_metadata()
     for key in ("XISF:CompressionCodecs", "XISF:CompressionLevel"):
         assert key not in meta and key not in stale
+
+
+# --------------------------------------------------------------------------
+# Compression subblocks (spec 10.6 and 10.6.1)
+# --------------------------------------------------------------------------
+
+# Independent decoders, so that the subblocks written are not checked only by
+# the reader of this package
+DECOMPRESSORS = {
+    "zlib": lambda b, u: zlib.decompress(b),
+    "lz4": lambda b, u: lz4.block.decompress(b, uncompressed_size=u),
+    "lz4hc": lambda b, u: lz4.block.decompress(b, uncompressed_size=u),
+    "zstd": lambda b, u: zstandard.decompress(b, max_output_size=u),
+}
+
+
+def subblock_lengths(path):
+    attr = written_image(path).get("subblocks")
+    return [tuple(int(v) for v in t.split(",")) for t in attr.split(":")]
+
+
+def decode_subblocks(path, codec):
+    """The block as an independent decoder rebuilds it from its subblocks."""
+    _, block = attached_block(path)
+    chunks, offset = [], 0
+    for c, u in subblock_lengths(path):
+        stored = block[offset : offset + c]
+        offset += c
+        chunks.append(stored if c == u else DECOMPRESSORS[codec](stored, u))
+    assert offset == len(block)
+    return b"".join(chunks)
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+@pytest.mark.parametrize("codec", CODECS)
+def test_subblocks_round_trip(tmp_path, codec, shuffle):
+    """Every subblock but the last has subblock_size uncompressed bytes, and
+    shuffling applies to the whole block, before its division (spec 10.6)."""
+    im = ramp_image()  # 36864 bytes
+    path = write(tmp_path, im, "t", codec=codec, shuffle=shuffle, subblock_size=5000, threads=3)
+
+    lengths = subblock_lengths(path)
+    assert [u for _, u in lengths] == [5000] * 7 + [1864]
+    assert all(c < u for c, u in lengths)
+    raw = planar_bytes(im)
+    assert decode_subblocks(path, codec) == (XISF._shuffle(raw, 4) if shuffle else raw)
+    np.testing.assert_array_equal(XISF(str(path)).read_image(0), im)
+
+
+@pytest.mark.parametrize("threads", [None, 1, 2, 16])
+def test_output_does_not_depend_on_threads(tmp_path, threads):
+    im = ramp_image()
+    reference = write(tmp_path, im, codec="zstd", shuffle=True, subblock_size=4096, threads=1)
+    reference_block = attached_block(reference)[1]
+    other = tmp_path / "other.xisf"
+    XISF.write(str(other), im, codec="zstd", shuffle=True, subblock_size=4096, threads=threads)
+    assert attached_block(other)[1] == reference_block
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_incompressible_subblocks_are_stored_uncompressed(tmp_path, codec):
+    """A subblock that compression does not shorten is stored unmodified, so
+    that every compressed subblock has c < u (spec 10.6.1)."""
+    im = np.zeros((64, 64, 3), dtype=np.uint8)
+    im[:32] = random_image(shape=(32, 64, 3))  # the first half of each channel plane
+    path = write(tmp_path, im, codec=codec, subblock_size=1024)
+
+    lengths = subblock_lengths(path)
+    assert any(c == u for c, u in lengths) and any(c < u for c, u in lengths)
+    assert all(c <= u for c, u in lengths)
+    assert decode_subblocks(path, codec) == planar_bytes(im)
+    np.testing.assert_array_equal(XISF(str(path)).read_image(0), im)
+
+
+def test_block_of_incompressible_subblocks_is_not_compressed(tmp_path):
+    """If no subblock can be shortened, the block is written without a
+    compression attribute (spec 10.6.1)."""
+    path = tmp_path / "raw.xisf"
+    _, used = XISF.write(str(path), random_image(), codec="zstd", subblock_size=1000)
+    assert used is None
+    image = written_image(path)
+    assert image.get("compression") is None and image.get("subblocks") is None
+    assert "XISF:CompressionCodecs" not in XISF(str(path)).get_file_metadata()
+
+
+@pytest.mark.parametrize("subblock_size", [None, 36864, 10**9])
+def test_no_subblocks_attribute_without_division(tmp_path, subblock_size):
+    """With subblock_size None, or no smaller than the block, the block is
+    compressed at once, exactly as before subblocks were supported."""
+    im = ramp_image()
+    path = write(tmp_path, im, codec="lz4hc", shuffle=True, subblock_size=subblock_size)
+    assert written_image(path).get("subblocks") is None
+    assert attached_block(path)[1] == XISF._compress(planar_bytes(im), "lz4hc", None, True, 4)
+
+
+def test_default_subblock_size_is_4_mib(tmp_path):
+    im = ramp_image(width=1100, height=1000, channels=1)  # 4.4 MB of Float32
+    path = write(tmp_path, im, codec="lz4")
+    assert [u for _, u in subblock_lengths(path)] == [4 * 1024 * 1024, im.nbytes - 4 * 1024 * 1024]
+    np.testing.assert_array_equal(XISF(str(path)).read_image(0), im)
+
+
+def test_checksum_covers_the_subblocks_as_stored(tmp_path):
+    """The checksum of a compressed block is that of its stored data (10.6.2)."""
+    path = write(tmp_path, ramp_image(), codec="zlib", subblock_size=3000)
+    digest = hashlib.sha1(attached_block(path)[1]).hexdigest()
+    assert written_image(path).get("checksum") == f"sha-1:{digest}"
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"subblock_size": 0}, "subblock_size must be a positive"),
+        ({"subblock_size": -1}, "subblock_size must be a positive"),
+        ({"subblock_size": 1.5}, "subblock_size must be a positive"),
+        ({"subblock_size": True}, "subblock_size must be a positive"),
+        ({"subblock_size": 2**31, "codec": "lz4"}, "exceeds the largest block"),
+        ({"threads": 0}, "threads must be a positive"),
+        ({"threads": "4"}, "threads must be a positive"),
+    ],
+)
+def test_invalid_subblock_arguments_are_refused(tmp_path, kwargs, match):
+    kwargs = {"codec": "zstd", **kwargs}
+    with pytest.raises(XISFError, match=match):
+        write(tmp_path, ramp_image(), **kwargs)
+
+
+def test_subblock_arguments_are_ignored_without_compression(tmp_path):
+    path = write(tmp_path, ramp_image(), subblock_size=0, threads=0)
+    assert written_image(path).get("compression") is None
